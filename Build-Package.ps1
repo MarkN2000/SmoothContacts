@@ -6,22 +6,22 @@ dotnet build $project -c Release --nologo
 if ($LASTEXITCODE -ne 0) { throw 'Releaseビルドに失敗しました。' }
 
 $version = ([xml](Get-Content -LiteralPath $project -Raw)).Project.PropertyGroup.Version
-$dll = Join-Path $PSScriptRoot 'SmoothContacts\bin\Release\net10.0\SmoothContacts.dll'
+$dll = Join-Path $PSScriptRoot 'SmoothContacts\bin\Release\net11.0\SmoothContacts.dll'
 $outputDir = Join-Path $PSScriptRoot 'dist'
 [IO.Directory]::CreateDirectory($outputDir) | Out-Null
 $output = Join-Path $outputDir "SmoothContacts-$version.zip"
 $temporary = "$output.tmp"
 $dependencies = @(
-    'ResoniteModding-BepisLoader-1.7.0'
-    'ResoniteModding-BepInExResoniteShim-0.9.3'
-    'ResoniteModding-BepisResoniteWrapper-1.0.2'
-    'ResoniteModding-BepisModSettings-1.6.6'
+    'ResoniteModding-BepisLoader-1.8.0'
+    'ResoniteModding-BepInExResoniteShim-0.10.0'
+    'ResoniteModding-BepisResoniteWrapper-1.1.0'
+    'ResoniteModding-BepisModSettings-1.7.0'
 )
 $manifest = [ordered]@{
     name = 'SmoothContacts'
     author = 'markn2000'
     version_number = $version
-    description = 'Reduces freezing when opening Contacts or clearing a search.'
+    description = 'Loads Contacts in batches to reduce freezing when opening the list or clearing a search. Includes an option to hide offline contacts.'
     website_url = 'https://github.com/MarkN2000/SmoothContacts'
     dependencies = $dependencies
 } | ConvertTo-Json

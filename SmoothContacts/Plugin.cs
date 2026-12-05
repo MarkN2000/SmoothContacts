@@ -6,6 +6,7 @@ using BepInEx.Configuration;
 using BepInEx.NET.Common;
 using BepInExResoniteShim;
 using BepisResoniteWrapper;
+using Elements.Core;
 using FrooxEngine;
 using FrooxEngine.UIX;
 using HarmonyLib;
@@ -13,7 +14,7 @@ using SkyFrost.Base;
 
 namespace SmoothContacts;
 
-[ResonitePlugin("markn2000.SmoothContacts", "SmoothContacts", "0.3.12", "markn2000", "https://github.com/MarkN2000/SmoothContacts")]
+[ResonitePlugin("markn2000.SmoothContacts", "SmoothContacts", "0.4.0", "markn2000", "https://github.com/MarkN2000/SmoothContacts")]
 [BepInDependency(BepInExResoniteShim.PluginMetadata.GUID, BepInDependency.DependencyFlags.HardDependency)]
 [BepInDependency(BepisResoniteWrapper.PluginMetadata.GUID, BepInDependency.DependencyFlags.HardDependency)]
 public sealed class Plugin : BasePlugin
@@ -61,6 +62,7 @@ internal static class ContactsPatches
     internal static readonly ConditionalWeakTable<ContactsDialog, Loading> Pending = new();
     internal static readonly ConditionalWeakTable<ContactsDialog, PriorityQueue<ContactItem, long>> Restoring = new();
     private static readonly ConditionalWeakTable<ContactsDialog, StrongBox<int>> Pauses = new();
+    internal static readonly ConditionalWeakTable<ContactsDialog, ContactFilter> Filters = new();
     internal static readonly AccessTools.FieldRef<ContactsDialog, Dictionary<string, ContactItem>> Items =
         AccessTools.FieldRefAccess<ContactsDialog, Dictionary<string, ContactItem>>("_contactItems");
     private static readonly AccessTools.FieldRef<ContactsDialog, List<ContactItem>> SearchResults =
@@ -96,10 +98,13 @@ internal static class ContactsPatches
         harmony.Patch(attach, transpiler: Patch(nameof(TranspileAttach)));
         harmony.Patch(commonUpdate, transpiler: Patch(nameof(TranspileSort)));
         harmony.Patch(activated, transpiler: Patch(nameof(TranspileSort)));
-        harmony.Patch(updateItem, prefix: Patch(nameof(BeforeItem)), transpiler: Patch(nameof(TranspileSort)));
+        harmony.Patch(updateItem, prefix: Patch(nameof(BeforeItem)), postfix: Patch(nameof(AfterItem)), transpiler: Patch(nameof(TranspileSort)));
         harmony.Patch(openPage, prefix: Patch(nameof(BeforeSelect)));
         harmony.Patch(selectId, prefix: Patch(nameof(BeforeSelect)));
-        harmony.Patch(search, prefix: Patch(nameof(BeforeSearch)), transpiler: Patch(nameof(TranspileSearch)));
+        harmony.Patch(search, prefix: Patch(nameof(BeforeSearch)), postfix: Patch(nameof(AfterSearch)), transpiler: Patch(nameof(TranspileSearch)));
+        harmony.Patch(Target("Messages_UnreadMessageCountChanged", typeof(int)), postfix: Patch(nameof(UnreadChanged)));
+        harmony.Patch(Target("RemoveContactItem", typeof(Contact)), postfix: Patch(nameof(RemovedItem)));
+        harmony.Patch(Target("set_SelectedContact", typeof(Contact)), prefix: Patch(nameof(ChangingSelection)), postfix: Patch(nameof(ChangedSelection)));
         harmony.Patch(dispose, prefix: Patch(nameof(OnDispose)));
     }
 
@@ -184,9 +189,13 @@ internal static class ContactsPatches
             return;
         }
         var state = new Loading(manager, update);
+        var messages = dialog.Cloud.Messages;
+        int Unread(ContactData data) => messages.GetUserMessages(data.UserId)?.UnreadCount ?? 0;
+        var filter = new ContactFilter(dialog, manager, update, Unread);
+        Filters.Add(dialog, filter);
+        filter.AddButton();
         Pending.Add(dialog, state);
         SortRequested(dialog) = false;
-        var messages = dialog.Cloud.Messages;
         dialog.StartTask(async () =>
         {
             Exception? failure = null;
@@ -197,7 +206,7 @@ internal static class ContactsPatches
                 var snapshot = new List<ContactData>();
                 manager.ForeachContactData(snapshot.Add);
                 // Contacts側のロックを解放してから未読数を読む。UIには触らない。
-                prepared = Prepare(snapshot, data => messages.GetUserMessages(data.UserId)?.UnreadCount ?? 0);
+                prepared = Prepare(snapshot, Unread);
             }
             catch (Exception error) { failure = error; }
             await default(ToWorld);
@@ -206,9 +215,162 @@ internal static class ContactsPatches
             {
                 if (failure != null) throw failure;
                 (state.Contacts, state.Order) = prepared;
+                filter.Ready = true;
+                filter.Refresh(prepared.Contacts);
             }
             catch (Exception error) { Abort(dialog, error); }
         });
+    }
+
+    internal sealed class ContactFilter(ContactsDialog dialog, ContactManager manager, Action<ContactData> update, Func<ContactData, int> unread)
+    {
+        internal bool Ready;
+        internal bool HideOffline = true;
+        internal string Term = "";
+        internal string? Opening;
+        internal readonly Dictionary<string, ContactData> All = [];
+        private Dictionary<string, int> order = [];
+
+        internal Loading SelectionWait() => new(manager, update) { Contacts = [] };
+        internal void Open(ContactData data)
+        {
+            Opening = data.UserId;
+            try { update(data); }
+            finally { Opening = null; }
+        }
+
+        internal void AddButton()
+        {
+            var field = Search(dialog).Target.Slot.GetComponent<RectTransform>();
+            var ui = new UIBuilder(field.Slot.Parent);
+            RadiantUI_Constants.SetupDefaultStyle(ui);
+            ui.Style.TextAutoSizeMin = 0;
+            var button = ui.Button("Hide\noffline");
+            var rect = button.Slot.GetComponent<RectTransform>();
+            rect.AnchorMin.Value = float2.Zero;
+            rect.AnchorMax.Value = new float2(0, 1);
+            rect.OffsetMin.Value = float2.Zero;
+            rect.OffsetMax.Value = new float2(60, 0);
+            field.OffsetMin.Value += new float2(64, 0);
+            var label = button.Label;
+            var normal = label.Color.Value;
+            label.Color.Value = RadiantUI_Constants.Hero.CYAN;
+            button.LocalPressed += (_, _) =>
+            {
+                HideOffline = !HideOffline;
+                label.Color.Value = HideOffline ? RadiantUI_Constants.Hero.CYAN : normal;
+                if (Ready && Term.Length == 0) Refresh();
+            };
+        }
+
+        internal bool Eligible(ContactData data) => data.UserId == Opening || data.UserId == dialog.SelectedContactId
+            || !HideOffline || data.CurrentStatus?.OnlineStatus is { } status && status != OnlineStatus.Offline
+            || data.Contact.ContactStatus == ContactStatus.Requested || unread(data) > 0;
+        internal bool Visible(ContactData data) => Term.Length == 0 ? Eligible(data) : MatchesContact(data, Term);
+
+        internal void Refresh(List<ContactData>? initial = null, bool existingHandled = false)
+        {
+            var items = Items(dialog);
+            if (!Pending.TryGetValue(dialog, out var state))
+            {
+                state = new Loading(manager, update);
+                Pending.Add(dialog, state);
+            }
+            state.ClearSpacer();
+            if (!existingHandled) Restoring.Remove(dialog);
+            Pauses.Remove(dialog);
+            if (initial != null)
+            {
+                order = state.Order;
+                foreach (var data in initial)
+                    if (ReferenceEquals(manager.GetContact(data.UserId), data.Contact)) All.TryAdd(data.UserId, data);
+            }
+            var missing = new List<ContactData>();
+            foreach (var data in All.Values)
+            {
+                if (data.Contact.ShouldBeHidden) continue;
+                if (!items.TryGetValue(data.UserId, out var item))
+                {
+                    if (Visible(data)) missing.Add(data);
+                }
+                else if (!existingHandled && Term.Length == 0)
+                {
+                    QueueRestore(item.Slot, dialog);
+                }
+            }
+            foreach (var data in missing) order.TryAdd(data.UserId, order.Count);
+            missing.Sort((a, b) => order[a.UserId].CompareTo(order[b.UserId]));
+            state.Order = order;
+            if (initial == null)
+            {
+                if (Term.Length > 0)
+                {
+                    int exact = missing.FindIndex(data => string.Equals(data.Contact.ContactUsername, Term, StringComparison.InvariantCultureIgnoreCase));
+                    if (exact > 0) (missing[0], missing[exact]) = (missing[exact], missing[0]);
+                }
+                if (missing.Count > 0) SortRequested(dialog) = true;
+            }
+            state.Contacts = missing;
+            state.Position = 0;
+            state.Deferred.Clear();
+            if (initial != null && Term.Length == 0) state.ReservedRows = -1;
+            if (missing.Count == 0 && state.Selection == null) EndLoading(dialog);
+        }
+
+        internal void UpdateVisibility(ContactData data)
+        {
+            if (Items(dialog).TryGetValue(data.UserId, out var item))
+            {
+                bool show = Visible(data);
+                if (item.Slot.ActiveSelf != show) item.Slot.ActiveSelf = show;
+            }
+        }
+
+        internal void UpdateUnread()
+        {
+            if (!HideOffline || Term.Length != 0) return;
+            var histories = new List<UserMessages>();
+            dialog.Cloud.Messages.GetAllUserMessages(histories);
+            foreach (var history in histories)
+            {
+                if (!All.TryGetValue(history.UserId, out var data) || data.Contact.ShouldBeHidden) continue;
+                if (Items(dialog).ContainsKey(data.UserId))
+                {
+                    if (data.CurrentStatus?.OnlineStatus is null or OnlineStatus.Offline) UpdateVisibility(data);
+                }
+                else if (history.UnreadCount > 0 && manager.GetContact(data.UserId) == data.Contact) update(data);
+            }
+        }
+    }
+
+    internal static bool MatchesContact(ContactData data, string term) =>
+        MatchesSearch(data.Contact.ContactUsername ?? data.UserId[2..], data.Contact.AlternateUsernames ?? [], term);
+
+    private static void AfterSearch(ContactsDialog __instance, TextEditor __0)
+    {
+        if (!Filters.TryGetValue(__instance, out var filter)) return;
+        filter.Term = NormalizeQuery(__0.TargetString);
+        if (filter.Ready) filter.Refresh(existingHandled: true);
+    }
+
+    private static void UnreadChanged(ContactsDialog __instance)
+    {
+        if (Filters.TryGetValue(__instance, out var filter)) __instance.RunSynchronously(filter.UpdateUnread);
+    }
+
+    private static void ChangingSelection(ContactsDialog __instance, out string? __state) =>
+        __state = __instance.SelectedContactId;
+
+    private static void ChangedSelection(ContactsDialog __instance, string? __state)
+    {
+        if (!Filters.TryGetValue(__instance, out var filter)) return;
+        if (__state != null && filter.All.TryGetValue(__state, out var old)) filter.UpdateVisibility(old);
+        if (__instance.SelectedContactId is { } id && filter.All.TryGetValue(id, out var data)) filter.UpdateVisibility(data);
+    }
+
+    private static void RemovedItem(ContactsDialog __instance, Contact __0)
+    {
+        if (Filters.TryGetValue(__instance, out var filter)) filter.All.Remove(__0.ContactUserId);
     }
 
     internal sealed class Loading(ContactManager manager, Action<ContactData> update)
@@ -298,7 +460,8 @@ internal static class ContactsPatches
                     remaining--;
                     try
                     {
-                        if (!item.IsRemoved && !item.Slot.ActiveSelf) item.Slot.ActiveSelf = true;
+                        if (!item.IsRemoved && !item.Slot.ActiveSelf &&
+                            (!Filters.TryGetValue(dialog, out var filter) || filter.Visible(item.Data))) item.Slot.ActiveSelf = true;
                     }
                     catch (Exception error) { ReportError?.Invoke(error); }
                 }
@@ -354,21 +517,30 @@ internal static class ContactsPatches
 
     internal static bool BeforeSelect(ContactsDialog __instance, string __0)
     {
-        if (string.IsNullOrEmpty(__0) || !Pending.TryGetValue(__instance, out var state)) return true;
-        state.Selection = null;
+        if (string.IsNullOrEmpty(__0)) return true;
+        Pending.TryGetValue(__instance, out var state);
+        Filters.TryGetValue(__instance, out var filter);
+        if (state == null && filter == null) return true;
+        if (state != null) state.Selection = null;
         if (Items(__instance).ContainsKey(__0) || SearchResults(__instance).Any(item => item.Contact.ContactUserId == __0)) return true;
-        if (state.Contacts == null || !__instance.Slot.IsActive)
+        if ((state != null && state.Contacts == null) || !__instance.Slot.IsActive)
         {
+            state ??= Pending.GetValue(__instance, _ => filter!.SelectionWait());
             state.Selection = __0;
             return false;
         }
         try
         {
             ContactData? data = null;
-            if (state.Order.TryGetValue(__0, out int index)) data = state.Contacts[index];
+            if (filter != null)
+            {
+                if (filter.All.TryGetValue(__0, out data) && !data.Contact.ShouldBeHidden) filter.Open(data);
+            }
+            else if (state!.Order.TryGetValue(__0, out int index)) data = state.Contacts![index];
             // ponytail: 索引にない選択だけO(N)。通常の選択には索引を使う。
             else state.Manager.ForeachContactData(candidate => { if (candidate.UserId == __0) data = candidate; });
-            if (data != null) Generate(__instance, state, data, NormalizeQuery(Search(__instance).Target.TargetString));
+            if (filter == null && data != null) Generate(__instance, state!, data, NormalizeQuery(Search(__instance).Target.TargetString));
+            if (state == null) return true;
             if (Items(__instance).ContainsKey(__0)) UpdateSpacer(__instance, state);
             else state.ClearSpacer();
         }
@@ -382,6 +554,14 @@ internal static class ContactsPatches
 
     internal static bool BeforeItem(ContactsDialog __instance, ContactData __0)
     {
+        if (Filters.TryGetValue(__instance, out var filter))
+        {
+            filter.All[__0.UserId] = __0;
+            if (__0.Contact.ShouldBeHidden || Items(__instance).ContainsKey(__0.UserId)) return true;
+            if (filter.Opening == __0.UserId) return true;
+            if (!filter.Visible(__0)) return false;
+            if (filter.Ready && filter.HideOffline && filter.Term.Length == 0) return true;
+        }
         if (Pending.TryGetValue(__instance, out var state) && !state.Creating && !Items(__instance).ContainsKey(__0.UserId))
         {
             state.Deferred[__0.UserId] = __0;
@@ -389,6 +569,11 @@ internal static class ContactsPatches
             return false;
         }
         return true;
+    }
+
+    private static void AfterItem(ContactsDialog __instance, ContactData __0, bool __runOriginal)
+    {
+        if (__runOriginal && Filters.TryGetValue(__instance, out var filter)) filter.UpdateVisibility(__0);
     }
 
     internal static void BeforeSearch(ContactsDialog __instance)
@@ -400,6 +585,12 @@ internal static class ContactsPatches
 
     internal static void QueueRestore(Slot slot, ContactsDialog dialog)
     {
+        if (Filters.TryGetValue(dialog, out var filter) && filter.HideOffline &&
+            !filter.Eligible(slot.GetComponent<ContactItem>().Data))
+        {
+            if (slot.ActiveSelf) slot.ActiveSelf = false;
+            return;
+        }
         if (!slot.ActiveSelf)
             Restoring.GetValue(dialog, _ => new()).Enqueue(slot.GetComponent<ContactItem>(), slot.OrderOffset);
     }
@@ -440,6 +631,7 @@ internal static class ContactsPatches
 
     internal static void OnDispose(ContactsDialog __instance)
     {
+        Filters.Remove(__instance);
         EndLoading(__instance);
         Restoring.Remove(__instance);
         Pauses.Remove(__instance);

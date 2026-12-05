@@ -4,7 +4,9 @@
 
 ![SmoothContacts](https://raw.githubusercontent.com/MarkN2000/SmoothContacts/main/icon.png)
 
-A [Resonite](https://resonite.com/) mod that reduces freezing when opening Contacts or clearing a search.
+A [Resonite](https://resonite.com/) mod that loads the Contacts list in batches to reduce freezing when you open it or clear a search.
+
+**Hide offline** is on by default. Contacts with unread messages or incoming friend requests stay visible, as does the person you're chatting with. Search includes offline contacts by name or alias. To show everyone, turn off **Hide offline** beside the search field. The remaining contacts appear in batches.
 
 Adjust the batch size and update interval in Bepis Mod Settings. Default: **5 contacts per batch, with 1 update skipped between batches**.
 

@@ -147,12 +147,14 @@ internal static class Program
             Patch(AccessTools.PropertyGetter(typeof(SyncRef<TextField>), "Target"), nameof(GetSearch));
             boundary.Patch(AccessTools.DeclaredMethod(typeof(ContactsDialog), "SearchTextChanged"),
                 prefix: new HarmonyMethod(typeof(ContactsPatches), nameof(ContactsPatches.BeforeSearch)),
+                postfix: new HarmonyMethod(typeof(ContactsPatches), "AfterSearch"),
                 transpiler: new HarmonyMethod(typeof(ContactsPatches), nameof(ContactsPatches.TranspileSearch)));
             CheckLoading(manager, current, Data);
             CheckSelection(manager, Data);
             CheckRestoring(manager, Data);
             CheckSpacer(manager, current, Data);
             CheckPauses(manager, Data);
+            CheckOfflineFilter(manager, Data);
         }
         finally { boundary.UnpatchSelf(); ContactsPatches.ReportError = null; }
 
@@ -302,6 +304,56 @@ internal static class Program
             ContactsPatches.BatchSize.Value = 10; ContactsPatches.PauseUpdates.Value = 0;
             visible = true; query = "";
         }
+    }
+
+    private static void CheckOfflineFilter(ContactManager manager, Func<string, OnlineStatus, ContactData> data)
+    {
+        var dialog = Empty<ContactsDialog>();
+        AccessTools.PropertySetter(typeof(Component), "Slot").Invoke(dialog, [root]);
+        AccessTools.Field(typeof(ContactsDialog), "_searchBar").SetValue(dialog, new SyncRef<TextField>());
+        SetListUI(dialog);
+        var items = ContactsPatches.Items(dialog) = [];
+        var contacts = new List<ContactData> { data("Alice", OnlineStatus.Online), data("Away", OnlineStatus.Away),
+            data("Busy", OnlineStatus.Busy), data("Request", OnlineStatus.Offline), data("Unread", OnlineStatus.Offline) };
+        contacts[3].Contact.ContactStatus = ContactStatus.Requested;
+        contacts.AddRange(Enumerable.Range(0, 10).Select(i => data($"offline{i}", OnlineStatus.Offline)));
+        contacts[5].Contact.AlternateUsernames = ["alias"];
+        void Generate(ContactData d)
+        {
+            if (ContactsPatches.BeforeItem(dialog, d)) items[d.UserId] = Item(d);
+        }
+        int Unread(ContactData d) => d.UserId == "Unread" ? 1 : 0;
+        var filter = new ContactsPatches.ContactFilter(dialog, manager, Generate, Unread) { Ready = true };
+        ContactsPatches.Filters.Add(dialog, filter);
+        var state = new ContactsPatches.Loading(manager, Generate);
+        (state.Contacts, state.Order) = ContactsPatches.Prepare(contacts, Unread);
+        ContactsPatches.Pending.Add(dialog, state);
+        query = ""; visible = true;
+        filter.Refresh(state.Contacts);
+        Tick(dialog);
+        Check(items.Count == 5 && contacts.Take(5).All(d => items.ContainsKey(d.UserId)),
+            "非表示ONでは未読・受信リクエスト・離席・取り込み中を生成し、他のオフライン行は作らない");
+        var searchChanged = AccessTools.MethodDelegate<Action<ContactsDialog, TextEditor>>(AccessTools.DeclaredMethod(typeof(ContactsDialog), "SearchTextChanged"));
+        void Search(string term) { query = term; searchChanged(dialog, Empty<TextEditor>()); }
+        Search("alia"); Tick(dialog);
+        Check(items.Count == 6 && items.ContainsKey("offline0") && !active[items["Alice"].Slot], "未生成のオフライン行を別名で検索し、一致した行だけを生成");
+        Search("");
+        Check(!active[items["offline0"].Slot], "検索解除でオフライン行を再び隠す");
+        Tick(dialog);
+        Check(contacts.Take(5).All(d => active[items[d.UserId].Slot]), "検索解除で対象の5行を再表示");
+        filter.HideOffline = false; filter.Refresh();
+        ContactsPatches.BatchSize.Value = 5; ContactsPatches.PauseUpdates.Value = 1;
+        Tick(dialog);
+        Check(active[items["offline0"].Slot] && items.Count == 10, "解除時に既存1行を再利用し、新規4行と同じ予算で表示");
+        Tick(dialog);
+        Check(items.Count == 10, "全員表示へ戻す途中でも1更新休む");
+        Tick(dialog);
+        Check(items.Count == contacts.Count, "残りの5行を生成して復帰完了");
+        AccessTools.Field(typeof(ContactsDialog), "_selectedContact").SetValue(dialog, contacts[5].Contact);
+        filter.HideOffline = true; filter.Refresh();
+        Check(active[items["offline0"].Slot] && !active[items["offline1"].Slot], "選択中のオフライン相手は既読でも残る");
+        Check(items.Values.Count(item => active[item.Slot]) == 6, "表示対象の5人と選択中の1人だけが残る");
+        ContactsPatches.OnDispose(dialog);
     }
 
     private static void CheckNativeOrder(ContactManager manager, Func<string, OnlineStatus, ContactData> data)
