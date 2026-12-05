@@ -14,7 +14,7 @@ using SkyFrost.Base;
 
 namespace SmoothContacts;
 
-[ResonitePlugin("markn2000.SmoothContacts", "SmoothContacts", "0.4.0", "markn2000", "https://github.com/MarkN2000/SmoothContacts")]
+[ResonitePlugin("markn2000.SmoothContacts", "SmoothContacts", "0.4.1", "markn2000", "https://github.com/MarkN2000/SmoothContacts")]
 [BepInDependency(BepInExResoniteShim.PluginMetadata.GUID, BepInDependency.DependencyFlags.HardDependency)]
 [BepInDependency(BepisResoniteWrapper.PluginMetadata.GUID, BepInDependency.DependencyFlags.HardDependency)]
 public sealed class Plugin : BasePlugin
@@ -51,12 +51,19 @@ internal static class ContactsPatches
 {
     internal static ConfigEntry<int> BatchSize = null!;
     internal static ConfigEntry<int> PauseUpdates = null!;
+    internal static ConfigEntry<bool> HideOfflineSetting = null!;
     internal static void BindSettings(ConfigFile config)
     {
         BatchSize = config.Bind("Loading", "Batch size", 5,
             "Maximum contacts to create or restore per batch. Values below 1 are treated as 1. Applies to the next batch.");
         PauseUpdates = config.Bind("Loading", "Updates to skip", 1,
             "Updates to skip between batches. 0 or less runs every update. Decreases shorten the current wait; increases apply after the next batch. No restart required.");
+        HideOfflineSetting = config.Bind("Display", "Hide offline", true, "Hide offline contacts in the Contacts list.");
+    }
+    internal static void ToggleHideOffline()
+    {
+        HideOfflineSetting.Value = !HideOfflineSetting.Value;
+        HideOfflineSetting.ConfigFile.Save();
     }
     internal static Action<Exception>? ReportError;
     internal static readonly ConditionalWeakTable<ContactsDialog, Loading> Pending = new();
@@ -225,7 +232,8 @@ internal static class ContactsPatches
     internal sealed class ContactFilter(ContactsDialog dialog, ContactManager manager, Action<ContactData> update, Func<ContactData, int> unread)
     {
         internal bool Ready;
-        internal bool HideOffline = true;
+        internal bool HideOffline => HideOfflineSetting.Value;
+        internal EventHandler? FilterChanged;
         internal string Term = "";
         internal string? Opening;
         internal readonly Dictionary<string, ContactData> All = [];
@@ -254,13 +262,16 @@ internal static class ContactsPatches
             field.OffsetMin.Value += new float2(64, 0);
             var label = button.Label;
             var normal = label.Color.Value;
-            label.Color.Value = RadiantUI_Constants.Hero.CYAN;
-            button.LocalPressed += (_, _) =>
+            void UpdateColor() => label.Color.Value = HideOffline ? RadiantUI_Constants.Hero.CYAN : normal;
+            UpdateColor();
+            FilterChanged = (_, _) => dialog.RunSynchronously(() =>
             {
-                HideOffline = !HideOffline;
-                label.Color.Value = HideOffline ? RadiantUI_Constants.Hero.CYAN : normal;
+                if (dialog.IsDisposed || dialog.IsDestroyed) return;
+                UpdateColor();
                 if (Ready && Term.Length == 0) Refresh();
-            };
+            });
+            HideOfflineSetting.SettingChanged += FilterChanged;
+            button.LocalPressed += (_, _) => ToggleHideOffline();
         }
 
         internal bool Eligible(ContactData data) => data.UserId == Opening || data.UserId == dialog.SelectedContactId
@@ -631,7 +642,11 @@ internal static class ContactsPatches
 
     internal static void OnDispose(ContactsDialog __instance)
     {
-        Filters.Remove(__instance);
+        if (Filters.TryGetValue(__instance, out var filter))
+        {
+            HideOfflineSetting.SettingChanged -= filter.FilterChanged;
+            Filters.Remove(__instance);
+        }
         EndLoading(__instance);
         Restoring.Remove(__instance);
         Pauses.Remove(__instance);

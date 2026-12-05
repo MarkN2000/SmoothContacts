@@ -177,10 +177,10 @@ internal static class Program
         {
             var config = new ConfigFile(path, false) { SaveOnConfigSet = false };
             ContactsPatches.BindSettings(config);
-            Check(config.Count == 2 && ContactsPatches.BatchSize.Value == 5 && ContactsPatches.PauseUpdates.Value == 1,
-                "設定の既定値は5件・1更新休止");
-            Check(config.Keys.All(key => key.Section == "Loading") && config.Keys.Select(key => key.Key)
-                .Order().SequenceEqual(new[] { "Batch size", "Updates to skip" }), "設定UIには英語の2項目だけ登録");
+            Check(config.Count == 3 && ContactsPatches.BatchSize.Value == 5 && ContactsPatches.PauseUpdates.Value == 1
+                && ContactsPatches.HideOfflineSetting.Value, "設定の既定値は5件・1更新休止・オフライン非表示ON");
+            Check(config.ContainsKey(new ConfigDefinition("Loading", "Batch size")) && config.ContainsKey(new ConfigDefinition("Loading", "Updates to skip"))
+                && config.ContainsKey(new ConfigDefinition("Display", "Hide offline")), "設定UIには英語の3項目を登録");
             var state = new ContactsPatches.Loading(Empty<ContactManager>(), _ => { }) {
                 Contacts = Enumerable.Repeat<ContactData>(null!, 100).ToList() };
             Check(state.TakeBatch(10) == (0, 10), "予算10件で進む");
@@ -188,9 +188,13 @@ internal static class Program
             ContactsPatches.PauseUpdates.Value = 2;
             Check(state.TakeBatch(3) == (10, 13), "残り予算3件で進む");
             Check(state.TakeBatch(0) == (13, 13), "検索で使い切った更新では生成しない");
-            config.Save();
+            ContactsPatches.ToggleHideOffline();
             ContactsPatches.BindSettings(new ConfigFile(path, false) { SaveOnConfigSet = false });
+            Check(!ContactsPatches.HideOfflineSetting.Value, "非表示をOFFにすると次回起動でもOFF");
             Check(ContactsPatches.BatchSize.Value == 3 && ContactsPatches.PauseUpdates.Value == 2, "両設定の保存と再読込");
+            ContactsPatches.ToggleHideOffline();
+            ContactsPatches.BindSettings(new ConfigFile(path, false) { SaveOnConfigSet = false });
+            Check(ContactsPatches.HideOfflineSetting.Value, "非表示をONに戻すと次回起動でもON");
             Check(state.TakeBatch(int.MaxValue) == (13, 100), "大きな予算でも全件数を超えない");
             Check(state.TakeBatch(10) == (100, 100), "完了後は進まない");
             Check((int)ContactsPatches.BatchSize.DefaultValue == 5 && (int)ContactsPatches.PauseUpdates.DefaultValue == 1,
@@ -341,7 +345,7 @@ internal static class Program
         Check(!active[items["offline0"].Slot], "検索解除でオフライン行を再び隠す");
         Tick(dialog);
         Check(contacts.Take(5).All(d => active[items[d.UserId].Slot]), "検索解除で対象の5行を再表示");
-        filter.HideOffline = false; filter.Refresh();
+        ContactsPatches.HideOfflineSetting.Value = false; filter.Refresh();
         ContactsPatches.BatchSize.Value = 5; ContactsPatches.PauseUpdates.Value = 1;
         Tick(dialog);
         Check(active[items["offline0"].Slot] && items.Count == 10, "解除時に既存1行を再利用し、新規4行と同じ予算で表示");
@@ -350,7 +354,7 @@ internal static class Program
         Tick(dialog);
         Check(items.Count == contacts.Count, "残りの5行を生成して復帰完了");
         AccessTools.Field(typeof(ContactsDialog), "_selectedContact").SetValue(dialog, contacts[5].Contact);
-        filter.HideOffline = true; filter.Refresh();
+        ContactsPatches.HideOfflineSetting.Value = true; filter.Refresh();
         Check(active[items["offline0"].Slot] && !active[items["offline1"].Slot], "選択中のオフライン相手は既読でも残る");
         Check(items.Values.Count(item => active[item.Slot]) == 6, "表示対象の5人と選択中の1人だけが残る");
         ContactsPatches.OnDispose(dialog);
