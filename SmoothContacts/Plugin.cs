@@ -14,7 +14,7 @@ using SkyFrost.Base;
 
 namespace SmoothContacts;
 
-[ResonitePlugin("markn2000.SmoothContacts", "SmoothContacts", "0.4.1", "markn2000", "https://github.com/MarkN2000/SmoothContacts")]
+[ResonitePlugin("markn2000.SmoothContacts", "SmoothContacts", "0.4.2", "markn2000", "https://github.com/MarkN2000/SmoothContacts")]
 [BepInDependency(BepInExResoniteShim.PluginMetadata.GUID, BepInDependency.DependencyFlags.HardDependency)]
 [BepInDependency(BepisResoniteWrapper.PluginMetadata.GUID, BepInDependency.DependencyFlags.HardDependency)]
 public sealed class Plugin : BasePlugin
@@ -276,6 +276,8 @@ internal static class ContactsPatches
 
         internal bool Eligible(ContactData data) => data.UserId == Opening || data.UserId == dialog.SelectedContactId
             || !HideOffline || data.CurrentStatus?.OnlineStatus is { } status && status != OnlineStatus.Offline
+            || data.Contact.ContactStatus == ContactStatus.Accepted
+                && data.CurrentStatus is { SessionType: UserSessionType.Headless, OnlineStatus: null, IsExpired: false }
             || data.Contact.ContactStatus == ContactStatus.Requested || unread(data) > 0;
         internal bool Visible(ContactData data) => Term.Length == 0 ? Eligible(data) : MatchesContact(data, Term);
 

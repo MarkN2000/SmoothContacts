@@ -357,6 +357,24 @@ internal static class Program
         ContactsPatches.HideOfflineSetting.Value = true; filter.Refresh();
         Check(active[items["offline0"].Slot] && !active[items["offline1"].Slot], "選択中のオフライン相手は既読でも残る");
         Check(items.Values.Count(item => active[item.Slot]) == 6, "表示対象の5人と選択中の1人だけが残る");
+        var headless = data("Headless", OnlineStatus.Offline);
+        var status = headless.CurrentStatus;
+        status.SessionType = UserSessionType.Headless;
+        status.LastStatusChange = DateTime.UtcNow;
+        status.OnlineStatus = null;
+        Generate(headless);
+        Check(items.ContainsKey(headless.UserId), "起動中のHeadlessフレンドはステータスが空でも生成する");
+        status.OnlineStatus = OnlineStatus.Offline;
+        filter.UpdateVisibility(headless);
+        Check(!active[items[headless.UserId].Slot], "終了通知を受けたHeadlessは非表示に戻る");
+        status.OnlineStatus = null;
+        filter.UpdateVisibility(headless);
+        Check(active[items[headless.UserId].Slot], "Headless再起動時に既存行を再表示する");
+        status.LastStatusChange = DateTime.MinValue;
+        Check(!filter.Eligible(headless), "期限切れのHeadlessは表示しない");
+        status.LastStatusChange = DateTime.UtcNow;
+        status.SessionType = UserSessionType.Unknown;
+        Check(!filter.Eligible(headless), "種類不明でステータスが空の相手は非表示のまま");
         ContactsPatches.OnDispose(dialog);
     }
 
